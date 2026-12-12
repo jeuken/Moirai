@@ -797,10 +797,11 @@ def rw_alignment(
         thres_rw2:  int = 2, 
         thres_de:   int = 10,
         shift:      int = 40,
-        lag:        int = 2,        
+        lag:        int = 2,
+        fix_new_seeds: bool = False,
     ):
     '''
-    Align random walks to seed. Doing this gives some confidence about the observed 
+    Align random walks to seed. Doing this gives some confidence about the observed
     smooth dynamics. In addition, through alignment a pseudo-temporal ordering of the
     cells is obtained. 
 
@@ -834,6 +835,10 @@ def rw_alignment(
         Integer indicating the shift range with which two random walks can be aligned
     lag :       int, optional
         Lag argument for autocorrelation
+    fix_new_seeds : bool, optional
+        Accept a new seed for walks not aligned to existing seeds when more than thres_rw1 walks align
+        to it (the rule described in the paper). False keeps the original check, which compares the
+        number of genes in the alignment (always 1) to thres_rw2 and so never accepts a new seed
 
     Returns
     ----------
@@ -956,13 +961,23 @@ def rw_alignment(
 
                 seed = walks[new_seed]
 
-                # Align mock
+                # Align mock (with the fix, the new seed is not aligned to itself, as for the first seed)
+                if fix_new_seeds:
+                    not_align = np.delete(not_align, np.where(not_align == new_seed))
                 gw_ids_nal, align_nal = align_dyn(not_align, expr, walks, gene_id, seed, seed_key, gw_ids_nal, align_nal, shift, thres_ac2, lag)
 
-                if len(align_nal.values()) > thres_rw2:
+                if fix_new_seeds:
+                    accept = len(align_nal[gene_id].get(seed_key, [])) > thres_rw1
+                else:
+                    accept = len(align_nal.values()) > thres_rw2
+
+                if accept:
                     gw_ids[gene_id].update(gw_ids_nal[gene_id])
                     align[gene_id].update(align_nal[gene_id])
                     al_seeds[gene_id][seed_key] = seed
+                    if fix_new_seeds:
+                        # Store the seed for alignment in subsequent passes
+                        seeds[gene_id][seed_key] = seed
 
     return gw_ids, align, seeds, al_seeds, seed_upd      
 
@@ -1062,6 +1077,7 @@ def run_moirai(
         alpha:          float = 0.1,
         min_cells:      int = 10,
         n_jobs:         int = -1,
+        fix_new_seeds:  bool = False,
     ):
     '''
     Given input AnnData:
@@ -1127,6 +1143,9 @@ def run_moirai(
         Minimum number of consecutive cells to have nonzero expression for updating edges
     n_jobs :        int, optional
         Number of parallel jobs for the random walks (-1 uses all available cores)
+    fix_new_seeds : bool, optional
+        Accept new seeds for walks not aligned to existing seeds as described in the paper (see rw_alignment);
+        False reproduces the original implementation, which never accepts them
 
     Returns
     ----------
@@ -1192,7 +1211,7 @@ def run_moirai(
         p_ac = np.array(p_ac)
 
         #   3. Align smooth gene dynamics of two random walks
-        p_gwids, align, seeds, al_seeds, seed_upd = rw_alignment(p_ac, expr, p_walk, seeds, al_seeds, seed_upd, align, thres_ac1, thres_ac2, thres_rw1, thres_rw2, thres_de, shift, lag)
+        p_gwids, align, seeds, al_seeds, seed_upd = rw_alignment(p_ac, expr, p_walk, seeds, al_seeds, seed_upd, align, thres_ac1, thres_ac2, thres_rw1, thres_rw2, thres_de, shift, lag, fix_new_seeds)
 
         #   4. Update edges
         adj_upd, updated_t = edge_update(p_gwids, p_walk, expr, nbr, adj_upd, updated_t, alpha, min_cells)
