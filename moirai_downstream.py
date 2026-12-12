@@ -4,6 +4,7 @@
 
 import numpy as np
 import random
+from scipy.sparse import issparse, csr_matrix
 from tqdm import tqdm
 from itertools import combinations, product
 from joblib import Parallel, delayed
@@ -134,28 +135,38 @@ def knn_impute(
     ----------
     pseud_norm :    np.array
         Scaled pseudotime prediction of cells that were aligned [0,1]
-    adj :           np.array
+    adj :           np.array | scipy.sparse matrix
         Biased adjacency matrix as returned by Moirai
-    
+
     Returns
     ----------
     pseud_norm_imp: np.array
-        Imputed, scaled pseudotime prediction [0,1]  
+        Imputed, scaled pseudotime prediction [0,1]
     '''
-    # Turn adjacency matrix into binary matrix
-    adj = np.sign(adj)
-
     # Get indices of cells with no pseudotime prediction
     no_pseut = np.where(np.isnan(pseud_norm))[0]
 
     # Initialize array to store imputed pseudotime
     pseud_norm_imp = pseud_norm.copy()
 
-    for cell in no_pseut:
-        neighbs = np.where(adj[cell,:] == 1)
-        pseut_cell = np.nanmean(pseud_norm[neighbs])
-        pseud_norm_imp[cell] = pseut_cell
-    
+    if issparse(adj):
+        adj = csr_matrix(adj)
+
+        for cell in no_pseut:
+            # Neighbors are the columns with positive edge weight
+            row = slice(adj.indptr[cell], adj.indptr[cell+1])
+            neighbs = np.sort(adj.indices[row][adj.data[row] > 0])
+            pseut_cell = np.nanmean(pseud_norm[neighbs])
+            pseud_norm_imp[cell] = pseut_cell
+    else:
+        # Turn adjacency matrix into binary matrix
+        adj = np.sign(adj)
+
+        for cell in no_pseut:
+            neighbs = np.where(adj[cell,:] == 1)
+            pseut_cell = np.nanmean(pseud_norm[neighbs])
+            pseud_norm_imp[cell] = pseut_cell
+
     return pseud_norm_imp
 
 def get_pos(

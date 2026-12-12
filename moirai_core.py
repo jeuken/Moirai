@@ -9,7 +9,7 @@ import scanpy as sc
 from itertools import groupby, chain
 from sklearn.neighbors import NearestNeighbors
 from sklearn.decomposition import FastICA
-from scipy.sparse import csgraph
+from scipy.sparse import csgraph, csr_matrix
 from anndata import AnnData
 from tqdm import tqdm
 from joblib import Parallel, delayed
@@ -29,17 +29,101 @@ def scale(
     Parameters
     ----------
     adj :   np.array
-        Adjacency matrix 
-    
+        Adjacency matrix, either dense (N x N) or in neighbor-list form (N x k)
+
     Returns
     ----------
     adj_s : np.array
         Scaled adjacency matrix
     '''
 
-    adj_s = adj / adj.sum(axis=1).reshape((-1,1)).repeat(adj.shape[1], axis=1)
+    adj_s = adj / adj.sum(axis=1).reshape((-1,1))
 
     return adj_s
+
+
+def autocorr_cols(
+        X:      np.array,
+        lag:    int = 2,
+    ):
+    '''
+    Compute the lag autocorrelation of every column of X at once. Equivalent to
+    calling pd.Series(X[:, g]).autocorr(lag) for every column g (i.e., the Pearson
+    correlation between the column and its lagged self).
+
+    Parameters
+    ----------
+    X :     np.array
+        Matrix (L x G) with the ordered observations along the rows
+    lag :   int, optional
+        Lag argument for autocorrelation
+
+    Returns
+    ----------
+    ac :    np.array
+        Autocorrelation per column (G), NaN where it is not defined
+    '''
+
+    X = np.asarray(X, dtype=float)
+    lag = abs(lag)
+    n = X.shape[0]
+
+    # Pair each observation with its lagged self
+    a = X[lag:]
+    b = X[:n-lag]
+
+    a = a - a.mean(axis=0)
+    b = b - b.mean(axis=0)
+
+    # Pearson correlation, NaN for constant dynamics (as in pandas)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        ac = (a * b).sum(axis=0) / np.sqrt((a * a).sum(axis=0) * (b * b).sum(axis=0))
+
+    return np.clip(ac, -1, 1)
+
+
+def shift_autocorr(
+        gene_c:     np.array,
+        gene_s:     np.array,
+        shift:      int = 40,
+        lag:        int = 2,
+    ):
+    '''
+    Compute the autocorrelation of the aggregated gene dynamics of a random walk and a seed,
+    for every shift of the random walk relative to the seed in range(-shift, shift).
+
+    Parameters
+    ----------
+    gene_c :    np.array
+        Gene dynamics along the random walk to be aligned
+    gene_s :    np.array
+        Gene dynamics along the seed
+    shift :     int, optional
+        Integer indicating the shift range with which two random walks can be aligned
+    lag :       int, optional
+        Lag argument for autocorrelation
+
+    Returns
+    ----------
+    ac :        np.array
+        Autocorrelation per shift (2 * shift)
+    '''
+
+    upper_c = len(gene_c)
+    upper_s = len(gene_s)
+    shifts = np.arange(-shift, shift)
+    gene_cs = np.concat((gene_c, gene_s))
+
+    # Positions of the random walk (per shift) and seed cells in the aggregated dynamics (2 * shift x L)
+    pt_c = np.arange(0, upper_c).reshape((1,-1)) + shifts.reshape((-1,1))
+    pt_s = np.broadcast_to(np.arange(0, upper_s), (len(shifts), upper_s))
+
+    # Order the aggregated dynamics for every shift. Note: ties between walk and seed
+    # positions are ordered by numpy's default (unstable) argsort, as in the original implementation
+    order = np.concat((pt_c, pt_s), axis=1).argsort(axis=1)
+    agg = gene_cs[order]
+
+    return autocorr_cols(agg.T, lag)
 
 
 def filter_cycles(
@@ -139,7 +223,7 @@ def compare_seeds(
         al_seeds:   dict,
         cand_s:     list,
         gene_id:    int,
-        expr:       pd.DataFrame,
+        expr:       np.array,
         nsd_seed:   int,
         len_seed:   int,
         seed_upd:   list,
@@ -161,8 +245,8 @@ def compare_seeds(
         List of cell indices of random walk selected as candidate seed
     gene_id :   int
         Integer indicator of gene ID (column index)
-    expr :      pd.DataFrame
-        Gene expression matrix
+    expr :      np.array
+        Gene expression matrix (cells x genes)
     nsd_seed :  int
         Number of smooth gene dynamics captured in candidate seed
     len_seed :  int
@@ -193,23 +277,17 @@ def compare_seeds(
     cur_seeds = list(seeds[gene_id].values())
 
     # Obtain gene dynamics of candidate seed
-    gene_s = expr.iloc[cand_s, gene_id]
-    upper_s = len(gene_s)
-    pt_s = np.array(list(range(0, upper_s)))
+    gene_s = expr[cand_s, gene_id]
 
     for i in range(0, len(cur_seeds)):
         if not_aligned:
 
             # Get gene dynamics for existing seed
-            gene_c = expr.iloc[cur_seeds[i], gene_id]
-            upper_c = len(gene_c)
+            gene_c = expr[cur_seeds[i], gene_id]
 
             # Align at possible shifts
-            for j in range(-shift, shift):
-                lower = j
-                pt_c = np.array(list(range(lower, upper_c + j))) 
-                ac = pd.Series(np.concat((gene_c, gene_s))[np.concat((pt_c, pt_s)).argsort()]).autocorr(lag=lag)
-
+            ac_shifts = shift_autocorr(gene_c, gene_s, shift, lag)
+            for ac in ac_shifts:
                 # Evaluate if autocorrelation is higher than threshold
                 if ac > thres_ac2:
                     # Just important if they can align - if they do, alignment can be fully terminated
@@ -246,7 +324,7 @@ def compare_seeds(
 
 def align_dyn(
       wc:          list,
-      expr:        pd.DataFrame,
+      expr:        np.array,
       walk:        list,
       gene_id:     int, 
       seed:        list,
@@ -264,8 +342,8 @@ def align_dyn(
     ----------
     wc :        list
         List containing the walk IDs to be aligned
-    expr :      pd.DataFrame
-        Gene expression matrix
+    expr :      np.array
+        Gene expression matrix (cells x genes)
     walk :      list
         Nested list of cell indices visited during the random walks
     gene_id :   int
@@ -301,26 +379,18 @@ def align_dyn(
     gw_ids[gene_id] = set()
 
     # Obtain seeds expression dynamics
-    gene_s = expr.iloc[seed, gene_id]
-    upper_s = len(gene_s)
-    pt_s = np.array(list(range(0, upper_s)))
+    gene_s = expr[seed, gene_id]
 
     # Iterate through all random walks to be aligned
     for w in wc:
         max = 0
         max_i = -shift - 10
 
-        gene_c = expr.iloc[walk[w], gene_id]
-        upper_c = len(gene_c)
+        gene_c = expr[walk[w], gene_id]
 
         # Align at possible shifts
-        for i in range(-shift, shift):
-            lower = i
-
-            pt_c = np.array(list(range(lower, upper_c + i))) 
-
-            ac = pd.Series(np.concat((gene_c, gene_s))[np.concat((pt_c, pt_s)).argsort()]).autocorr(lag=lag)
-
+        ac_shifts = shift_autocorr(gene_c, gene_s, shift, lag)
+        for i, ac in zip(range(-shift, shift), ac_shifts):
             # Evaluate if autocorrelation is higher than threshold and current highest score
             if ac > max and ac > thres_ac2:
                 max = ac
@@ -341,7 +411,7 @@ def align_dyn(
 
 
 def filter_zero_expr(
-        expr:       pd.DataFrame,
+        expr:       np.array,
         w:          list,
         g:          int,
         min_cells:  int = 10,
@@ -351,8 +421,8 @@ def filter_zero_expr(
 
     Parameters
     ----------
-    expr :      pd.DataFrame
-        Gene expression matrix
+    expr :      np.array
+        Gene expression matrix (cells x genes)
     w :         list
         List of cell indices visited during the random walk
     g :         int
@@ -370,7 +440,7 @@ def filter_zero_expr(
     zero_id = list()
 
     # Get binary representation of gene dynamics for walk
-    expr_bin = np.sign(expr.iloc[w, g]).values
+    expr_bin = np.sign(expr[w, g])
 
     # Get lower bound value to give unique, positive IDs to zero entries
     # these IDs correspond to their index (location)
@@ -400,10 +470,8 @@ def get_transitions(
         walk_idg:       list,
         walks:          list,
         gene_id:        int,
-        N:              int,
-        k:              int,
-        reshape_arg:    np.array,
-        expr:           pd.DataFrame,
+        nbr:            np.array,
+        expr:           np.array,
         min_cells:      int = 10,
     ):
     '''
@@ -417,28 +485,22 @@ def get_transitions(
         Nested list of cell indices visited during the random walks
     g :             int
         Integer indicator of gene ID (column index)
-    N :             int
-        Number of cells in data 
-    k :             int
-        Number of neighbors
-    reshape_arg :   np.array
-        Indices of neighbors in adjacency matrix
-    expr :          pd.DataFrame
-        Gene expression matrix
+    nbr :           np.array
+        Indices of the neighbors of each cell (N x k)
+    expr :          np.array
+        Gene expression matrix (cells x genes)
     min_cells :     int, optional
         Minimum number of consecutive cells to have nonzero expression for updating edges
 
     Returns
     ----------
     transitions :   np.array
-        Matrix with binary indication of transitions that should be updated
+        Sorted, unique flat indices (row * k + neighbor position) of the transitions in the
+        N x k transition matrix that should be updated
     '''
 
-    # Initialize empty matrix to store transitions (binary encoding)
-    transitions = np.zeros((N, N))
-
-    # Filter random walks to remove long zero expression regions 
-    walk_fil = Parallel(n_jobs=-1)(delayed(filter_zero_expr)(expr, walks[w], gene_id, min_cells) for w in walk_idg)
+    # Filter random walks to remove long zero expression regions
+    walk_fil = [filter_zero_expr(expr, walks[w], gene_id, min_cells) for w in walk_idg]
 
     tr_idx = [[],[]]
 
@@ -455,12 +517,16 @@ def get_transitions(
     row_upd = np.delete(np.array(tr_idx[0]), tr_drop)
     col_upd = np.delete(np.array(tr_idx[1]), tr_drop)
 
-    # Enter transitions in final matrix
-    transitions[row_upd.astype(int), col_upd.astype(int)] = 1
+    row_upd = row_upd.astype(int)
+    col_upd = col_upd.astype(int)
 
-    # Reshape to N x k 
-    transitions = transitions[reshape_arg].reshape((N, k))
-    
+    # Locate each transition among the neighbors of its origin cell
+    hit = nbr[row_upd] == col_upd.reshape((-1,1))
+    is_edge = hit.any(axis=1)
+
+    # Encode transitions as flat indices into the N x k transition matrix
+    transitions = np.unique(row_upd[is_edge] * nbr.shape[1] + hit[is_edge].argmax(axis=1))
+
     return transitions
 
 
@@ -501,8 +567,11 @@ def adj_constr(
 
     Returns
     ----------
+    nbr :   np.array
+        Indices of the neighbors of each cell, sorted by cell index (N x k)
     adj_w : np.array
-        Shortest-path distance biased adjacency matrix
+        Shortest-path distance biased transition probabilities from each cell to the
+        neighbors in nbr (N x k)
     '''
 
     if type(reduced) == str:
@@ -587,28 +656,66 @@ def adj_constr(
     x_sum = np.sum(adj_s, axis=1).reshape((-1,1))
     adj_s = adj_s / x_sum
 
-    adj_w = adj_bin.toarray()
-    adj_w[ind] = adj_s.flatten()
+    #   4. Store as neighbor list (N x k) instead of a dense N x N matrix. Neighbors are
+    #      ordered by cell index, as in the rows of a dense adjacency matrix, so random
+    #      walks draw the same neighbor as they would from the dense matrix
+    nbr = ind[1].reshape((N, knn)).astype(np.int64)
+    order = np.argsort(nbr, axis=1, kind='stable')
+    nbr = np.take_along_axis(nbr, order, axis=1)
+    adj_w = np.take_along_axis(adj_s, order, axis=1)
 
-    return adj_w, ind
+    return nbr, adj_w
 
    
+def walk_step(
+        cell:       int,
+        nbr:        np.array,
+        adj_1:      np.array,
+    ):
+    '''
+    Draw the next cell of a random walk from the neighbors of the current cell.
+
+    Parameters
+    ----------
+    cell :      int
+        Index of current cell
+    nbr :       np.array
+        Indices of the neighbors of each cell (N x k)
+    adj_1 :     np.array
+        Transition probabilities from each cell to its neighbors (N x k)
+
+    Returns
+    ----------
+    next_cell : int
+        Index of next cell
+    '''
+
+    p = adj_1[cell,:]
+    next_cell = nbr[cell, np.where(p == np.random.choice(p, None, True, p))[0][0]]
+
+    return next_cell
+
+
 def random_walk(
         start_idx:  int,
+        nbr:        np.array,
         adj_1:      np.array,
         n_iter:     int = 50,
         max_steps:  int = 250,
-        thres_rev:  int = 1, 
+        thres_rev:  int = 1,
         ):
     '''
-    Perform random walk on weighted graph. 
+    Perform random walk on weighted graph.
 
     Parameters
     ----------
     start_idx : int
         Index of cell from which to initate the random walks
+    nbr :       np.array
+        Indices of the neighbors of each cell (N x k)
     adj_1 :     np.array
-        Adjacency matrix with weighted entries based on pseudotime difference between cell and its neighbors
+        Transition probabilities from each cell to its neighbors (N x k), weighted based on
+        pseudotime difference between cell and its neighbors
     n_iter :    int
         Number of random walks to perform per iteration
     max_steps : int
@@ -628,12 +735,12 @@ def random_walk(
          walk.append([start_idx])
          for i in range(0, max_steps):
             if i == 0:
-                 next_cell = np.where(adj_1[start_idx,:] == np.random.choice(adj_1[start_idx,:], None, True, adj_1[start_idx,:]))[0][0]
+                 next_cell = walk_step(start_idx, nbr, adj_1)
                  cur_cell = next_cell
                  walk[j].append(cur_cell)
             else:
                 try:
-                    next_cell = np.where(adj_1[cur_cell,:] == np.random.choice(adj_1[cur_cell,:], None, True, adj_1[cur_cell,:]))[0][0]
+                    next_cell = walk_step(cur_cell, nbr, adj_1)
                     
                     # Check if cell has already been visited thres_rev times 
                     if len(np.where(walk[j] == next_cell)[0]) > thres_rev:
@@ -648,17 +755,17 @@ def random_walk(
 
 
 def autocor(
-        expr :  pd.DataFrame,
+        expr :  np.array,
         w :     list,
         lag:    int = 2,
     ):
     '''
     Compute autocorrelation of gene dynamics along random walk.
-    
+
     Parameters
     ----------
-    expr :      pd.DataFrame
-        Gene expression matrix
+    expr :      np.array
+        Gene expression matrix (cells x genes)
     walk :      list
         List of cell indices visited during the random walks
     lag :       int
@@ -666,24 +773,19 @@ def autocor(
 
     Returns
     ----------
-    ac_w :      list
-        Nested list of autocorrelation for each gene per random walk (W x G)
+    ac_w :      np.array
+        Autocorrelation for each gene along the random walk (G)
     '''
 
-    n_genes = expr.shape[1]
-    ac_w = np.zeros(n_genes)
-    
-    # Iterate over genes and compute autocorrelation
-    for g in range(0, n_genes):
-        ac = expr.iloc[w, g].autocorr(lag=lag)
-        ac_w[g] = ac
-    
-    return np.array(ac_w)
+    # Compute autocorrelation for all genes at once
+    ac_w = autocorr_cols(expr[w], lag)
+
+    return ac_w
 
 
 def rw_alignment(
         ac_w:       np.array,
-        expr:       pd.DataFrame, 
+        expr:       np.array, 
         walks:      list,
         seeds:      dict,
         al_seeds:   dict,
@@ -706,8 +808,8 @@ def rw_alignment(
     ----------
     ac_w :      list
         Nested list of autocorrelation for each gene per random walk (W x G)
-    expr :      pd.DataFrame
-        Gene expression matrix
+    expr :      np.array
+        Gene expression matrix (cells x genes)
     walks :     list
         Nested list of cell indices visited during the random walks
     seeds :     dict
@@ -769,7 +871,7 @@ def rw_alignment(
         walks_fil = np.intersect1d(walk_ids, walks_thres)
 
         # Filter random walks once more for dynamic expression
-        walks_fil = [w for w in walks_fil if np.sign(expr.iloc[walks[w], gene_id]).sum() > thres_de]
+        walks_fil = [w for w in walks_fil if np.sign(expr[walks[w], gene_id]).sum() > thres_de]
         walks_fil = np.array(walks_fil)
         wc = walks_fil
 
@@ -868,59 +970,64 @@ def rw_alignment(
 def edge_update(
         gw_ids:     dict,
         walks:      list,
-        expr:       pd.DataFrame,
+        expr:       np.array,
+        nbr:        np.array,
         adj_upd:    np.array,
-        updated_t:  np.array,
-        ind:        np.array,
+        updated_t:  dict,
         alpha:      float = 0.05,
         min_cells:  int = 10,
     ):
     '''
     Update edge weights given cluster confidence
-    
+
     Parameters
     ----------
     gw_ids :    dict
         Dictionary storing cell indices to be updated with corresponding gene ID
     walks :     list
         Nested list of cell indices visited during the random walks
-    expr :      pd.DataFrame
-        Gene expression matrix
+    expr :      np.array
+        Gene expression matrix (cells x genes)
+    nbr :       np.array
+        Indices of the neighbors of each cell (N x k)
     adj_upd :   np.array
-        Biased adjacency matrix to update
+        Biased transition probabilities to update (N x k)
+    updated_t : dict
+        Dictionary mapping gene ID to the flat indices of the transitions already updated for this gene
     alpha :     float, optional
-        Value to update edge weight with 
+        Value to update edge weight with
     min_cells :     int, optional
         Minimum number of consecutive cells to have nonzero expression for updating edges
 
     Returns
     ----------
-    adj_s : np.array
-        Updated adjacency matrix 
+    adj_s :     np.array
+        Updated transition probabilities (N x k)
+    updated_t : dict
+        Updated dictionary of transitions updated per gene
     '''
 
-    upd = np.zeros(updated_t.shape)
-
-    reshape_arg = np.where(adj_upd > 0)
-    reshape_arg = ind
+    # Number of genes for which each transition is updated
+    upd = np.zeros(adj_upd.size)
 
     for g in gw_ids.keys():
         walk_idg = list(gw_ids[g])
 
         # Find transitions that have not yet been updated for this gene
-        transitions = get_transitions(walk_idg, walks, g, upd.shape[1], upd.shape[2], reshape_arg, expr, min_cells)
-        transitions_new = (transitions - updated_t[g,:,:]) * transitions
-        upd[g,:,:] = transitions_new # Maybe should become a for-loop, so that the update matrices can have shape G X N X k
+        transitions = get_transitions(walk_idg, walks, g, nbr, expr, min_cells)
+        updated_g = updated_t.get(g, np.array([], dtype=np.int64))
+        transitions_new = np.setdiff1d(transitions, updated_g, assume_unique=True)
+        upd[transitions_new] += 1
 
         # Update transition matrix
-        updated_t[g, :, :] = updated_t[g, :, :] + transitions_new
+        updated_t[g] = np.union1d(updated_g, transitions_new)
 
     # Let update magnitude depend on number of smooth dynamics the transition was part of
-    upd_w = upd.sum(axis=0) * alpha
+    upd_w = upd.reshape(adj_upd.shape) * alpha
     upd_w += np.sign(upd_w)
     upd_w[np.where(upd_w == 0)] = 1
 
-    adj_upd[reshape_arg] *= upd_w.flatten()
+    adj_upd = adj_upd * upd_w
 
     # Re-scale adjacency matrix so that edge weights represent transition probabilities
     adj_new = scale(adj_upd)
@@ -954,6 +1061,7 @@ def run_moirai(
         lag:            int = 2,
         alpha:          float = 0.1,
         min_cells:      int = 10,
+        n_jobs:         int = -1,
     ):
     '''
     Given input AnnData:
@@ -1017,11 +1125,13 @@ def run_moirai(
         Value to update edge weight with 
     min_cells :     int, optional
         Minimum number of consecutive cells to have nonzero expression for updating edges
-    
+    n_jobs :        int, optional
+        Number of parallel jobs for the random walks (-1 uses all available cores)
+
     Returns
     ----------
-    adj_upd :       np.array
-        Updated adjacency matrix
+    adj_upd :       scipy.sparse.csr_matrix
+        Updated adjacency matrix (N x N, with k nonzero entries per row)
     align :         dict
         Dictionary mapping gene ID to random walks with smooth dynamics for this gene
     al_seeds :      dict
@@ -1048,44 +1158,47 @@ def run_moirai(
     if log_transform:
         palantir.preprocess.log_transform(ad)
     
-    # Get gene expression matrix
-    expr = ad.to_df()
-
+    # Get gene expression matrix (only densify the genes that are used)
     if highly_var:
         sc.pp.highly_variable_genes(ad, n_top_genes=n_top_genes, flavor="cell_ranger")
-        expr = expr.iloc[:, np.where(ad.var['highly_variable'] == True)[0]]
-        G = n_top_genes
+        genes = np.where(ad.var['highly_variable'] == True)[0]
     else:
-        G = ad.shape[1]    
+        genes = np.arange(ad.shape[1])
 
-    # Initialize matrix to store updated transitions through binary encoding
+    expr = ad[:, genes].to_df().to_numpy()
+
+    # Initialize dictionary to store updated transitions per gene
     N = ad.shape[0]
-    updated_t = np.zeros((G, N, nn_adj))
+    updated_t = dict()
 
-    # Adjacency matrix to update
-    adj_upd, ind = adj_constr(ad, start_cell, reduced, metric, n_comp_emb, nn_adj, nn_emb)
+    # Adjacency matrix to update (neighbor list, N x k)
+    nbr, adj_upd = adj_constr(ad, start_cell, reduced, metric, n_comp_emb, nn_adj, nn_emb)
 
     for p in tqdm(range(0, n_passes)):
         # Per pass:
         #   1a. Perform random walk
-        p_walk = Parallel(n_jobs=-1)(delayed(random_walk)(s, adj_upd, n_iter, max_steps, thres_rev) for s in start_cell)
+        p_walk = Parallel(n_jobs=n_jobs)(delayed(random_walk)(s, nbr, adj_upd, n_iter, max_steps, thres_rev) for s in start_cell)
         #   1b. Unlist nested list of random walks
         p_walk = list(chain(*p_walk))
         #   1c. Filter for random walks of at least thres_wl cells
         p_walk = [w for w in p_walk if len(w) > thres_wl]
         #   1d. Filter out cycles from random walks
-        p_walk = Parallel(n_jobs=-1)(delayed(filter_cycles)(w) for w in p_walk)
+        p_walk = [filter_cycles(w) for w in p_walk]
         #   1e. Final filter to remove short random walks
         p_walk = [w for w in p_walk if len(w) > thres_wl]
 
         #   2. Compute autocorrelation for each gene-walk combination
-        p_ac = Parallel(n_jobs=-1)(delayed(autocor)(expr, w, lag) for w in p_walk)
+        p_ac = [autocor(expr, w, lag) for w in p_walk]
         p_ac = np.array(p_ac)
 
         #   3. Align smooth gene dynamics of two random walks
         p_gwids, align, seeds, al_seeds, seed_upd = rw_alignment(p_ac, expr, p_walk, seeds, al_seeds, seed_upd, align, thres_ac1, thres_ac2, thres_rw1, thres_rw2, thres_de, shift, lag)
 
         #   4. Update edges
-        adj_upd, updated_t = edge_update(p_gwids, p_walk, expr, adj_upd, updated_t, ind, alpha, min_cells)
+        adj_upd, updated_t = edge_update(p_gwids, p_walk, expr, nbr, adj_upd, updated_t, alpha, min_cells)
+
+    # Return the updated adjacency matrix as sparse N x N matrix
+    k = nbr.shape[1]
+    adj_upd = csr_matrix((adj_upd.ravel(), nbr.ravel(), np.arange(0, N * k + 1, k)), shape=(N, N))
 
     return adj_upd, align, al_seeds, seeds, seed_upd
