@@ -169,35 +169,104 @@ def knn_impute(
 
     return pseud_norm_imp
 
+class AlignMatrix:
+    '''
+    Seed-wise alignment matrix (G x N x L: seeds x rows x columns), stored without padding. Row 0 of each
+    seed is the seed walk, the following rows are the walks aligned to it; each row is stored as its first
+    column and its cell indices. Equivalent to a dense matrix padded with -1, whose size is set by the seed
+    with the most aligned walks and would mostly consist of padding.
+    '''
+
+    def __init__(
+            self,
+            nsed:   int,
+            nrow:   int,
+            ncol:   int,
+        ):
+        self.shape = (nsed, nrow + 1, ncol)
+        self.rows = [[] for _ in range(nsed)]
+
+    def add(
+            self,
+            i:      int,
+            lower:  int,
+            cells:  list,
+        ):
+        '''Append a row to seed i, starting at column lower.'''
+        cells = np.asarray(cells, dtype=np.int64)
+        if lower < 0 or lower + len(cells) > self.shape[2] or len(self.rows[i]) >= self.shape[1]:
+            raise ValueError('row does not fit in the alignment matrix')
+        self.rows[i].append((int(lower), cells))
+
+    def row_sums(self):
+        '''Sum of the cell indices per row (seeds x rows), 0 for empty rows.'''
+        sums = np.zeros(self.shape[:2], dtype=np.int64)
+        for i, rows in enumerate(self.rows):
+            for j, (_, cells) in enumerate(rows):
+                sums[i, j] = cells.sum()
+        return sums
+
+    def entries(
+            self,
+            i:      int,
+        ):
+        '''Cell indices and their columns for seed i, in row-major order.'''
+        rows = self.rows[i]
+        if not rows:
+            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+        cells = np.concatenate([c for _, c in rows])
+        cols = np.concatenate([np.arange(lower, lower + len(c)) for lower, c in rows])
+        return cells, cols
+
+    def has_padding(
+            self,
+            i:      int,
+        ):
+        '''True if the dense matrix of seed i would contain empty entries.'''
+        rows = self.rows[i]
+        return len(rows) < self.shape[1] or any(lower != 0 or len(c) != self.shape[2] for lower, c in rows)
+
+
 def get_pos(
-        c:          int, 
         s:          tuple,
         i:          int,
         pt_dict:    dict,
-        gw_al:      dict,
+        gw_al:      AlignMatrix,
         mapping:    dict,
     ):
     '''
-    Retrieve positions of cell in gw_al matrix.
+    Retrieve positions of all cells in the gw_al matrix of a seed, in a single pass over the matrix.
 
     Parameters
     ----------
-    c :         int
-        Cell index
     s :         tuple
-        Key of seed 
+        Key of seed
     i :         int
         Integer index of seed
     pt_dict :   dict
         Dictionary mapping a cell ID to its positions in the total alignment
-    gw_al :     dict
-        A 3D matrix storing the alignment per gene (G x N x L)
+    gw_al :     AlignMatrix
+        Seed-wise alignment matrix (G x N x L)
     mapping :   dict
         Dictionary of gene IDs whose alignment matrices could be aligned to that of other genes
     '''
 
-    pos = np.where(gw_al[i,:,:] == c)[1] +int(mapping[s])
-    pt_dict[c].extend(pos)
+    # Cell indices and positions of all entries, in row-major order
+    cells, cols = gw_al.entries(i)
+
+    # Group positions by cell (stable sort keeps the row-major order within each cell)
+    order = np.argsort(cells, kind='stable')
+    cells = cells[order]
+    pos = cols[order] + int(mapping[s])
+    u, first = np.unique(cells, return_index=True)
+    pos = np.split(pos, first[1:])
+
+    # Without padding, the original implementation (np.unique(...)[:-1] to drop NaN) skips the last cell
+    if not gw_al.has_padding(i):
+        u, pos = u[:-1], pos[:-1]
+
+    for c, p in zip(u, pos):
+        pt_dict[c].extend(p)
 
 # ─────────────────────────────────────────────────────────────
 #   Functions
@@ -228,18 +297,17 @@ def genew_align(
     
     Returns
     ----------
-    gw_al :     np.array
-        A 3D matrix storing the alignment per gene (G x N x L), with G number of genes, N rows for storing
-        the random walks, and L columns which should equal 2 * shift + max_steps
+    gw_al :     AlignMatrix
+        Seed-wise alignment matrix (G x N x L), with G number of seeds, N rows for storing the random
+        walks, and L columns which should equal 2 * shift + max_steps
     gm_id :     list
         List of gene-ID - seed-ID pair keys for locating the pairs of seeds to align
     '''
-    
+
     ncol = max_steps + 2 * shift
     nsed = sum([len(align[g]) for g in align.keys()])
 
-    gw_al = np.zeros((nsed, nrow+1, ncol))
-    gw_al[:] = np.nan
+    gw_al = AlignMatrix(nsed, nrow, ncol)
 
     # Initialize list to store ID for seeds stored along third axis
     gm_id = []
@@ -252,9 +320,8 @@ def genew_align(
 
             # Enter seed as first row in matrix
             seed = al_seeds[gene][se]
-            upper = shift + len(seed)
 
-            gw_al[gs, 0, shift:upper] = seed
+            gw_al.add(gs, shift, seed)
 
             for j, w in enumerate(align[gene][se]):
                 j+= 1
@@ -264,10 +331,9 @@ def genew_align(
                 walk = w[1]
 
                 lower = shift + shift_w
-                upper = lower + len(walk)
 
                 # Enter random walk at appropriate position relative to seed
-                gw_al[gs, j, lower:upper] = walk
+                gw_al.add(gs, lower, walk)
 
             
             gm_id.append((gene, se))
@@ -277,7 +343,7 @@ def genew_align(
 
 
 def get_exact_match(
-       gw_al:   np.array,
+       gw_al:   AlignMatrix,
        gm_id:   list,
        align:   dict, 
     ):
@@ -286,8 +352,8 @@ def get_exact_match(
 
     Parameters
     ----------
-    gw_al :     np.array
-        A 3D matrix storing the alignment per gene (G x N x L)
+    gw_al :     AlignMatrix
+        Seed-wise alignment matrix (G x N x L)
     gm_id :     list
         List of gene-ID - seed-ID pair keys for locating the pairs of seeds to align
     align :     dict
@@ -300,7 +366,7 @@ def get_exact_match(
     '''
 
     # Compute rowwise sums per seed
-    sums = np.nansum(gw_al, axis=2)
+    sums = gw_al.row_sums()
 
     # Get unique counts 
     u, c = np.unique(sums, return_counts=True)
@@ -484,7 +550,7 @@ def get_mapping(
 
 def get_al_mtx(
       align:        dict,
-      gw_al:        np.array,
+      gw_al:        AlignMatrix,
       gm_id:        list,
       shift:        int,
       max_steps:    int, 
@@ -502,8 +568,8 @@ def get_al_mtx(
     ----------
     align :     dict
         Dictionary mapping gene ID to random walks with smooth dynamics for this gene
-    gw_al :     np.array
-        A 3D matrix storing the alignment per gene (G x N x L)
+    gw_al :     AlignMatrix
+        Seed-wise alignment matrix (G x N x L)
     gm_id :     list
         List of gene-ID - seed-ID pair keys for locating the pairs of seeds to align    
     shift :     int
@@ -651,8 +717,7 @@ def get_al_mtx(
 
     for i, s in enumerate(gm_id):
         if s in mapping.keys():
-            cells = np.unique(gw_al[i,:,:])[:-1]
-            Parallel(n_jobs=-1, backend='threading')(delayed(get_pos)(c, s, i, pt_dict, gw_al, mapping) for c in cells)
+            get_pos(s, i, pt_dict, gw_al, mapping)
 
     return pt_dict, not_aligned
 
@@ -661,7 +726,7 @@ def get_pseudotime(
       shift:        int,
       max_steps:    int,
       align:        dict,
-      gw_al:        np.array,
+      gw_al:        AlignMatrix,
       gm_id:        list,
       ex_match:     dict,
       N:            int,
@@ -681,8 +746,8 @@ def get_pseudotime(
         Max number of cells to visit during random walk
     align :         dict
         Dictionary mapping gene ID to random walks with smooth dynamics for this gene
-    gw_al :         np.array
-        A 3D matrix storing the alignment per gene (G x N x L)
+    gw_al :         AlignMatrix
+        Seed-wise alignment matrix (G x N x L)
     gm_id :         list
         List of gene-ID - seed-ID pair keys for locating the pairs of seeds to align
     ex_match :      dict
