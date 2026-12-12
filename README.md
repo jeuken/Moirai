@@ -21,6 +21,10 @@ transition updates. Entry point: `run_moirai()`.
 pseudotime axis, including approximate-match alignment and k-NN imputation for unaligned cells.
 Entry point: `pseudotime_pred()`.
 
+**`entropy_comp.py`** — fate probabilities and entropy over lineage bias, computed from the
+updated transition matrix returned by `run_moirai()`. Entry points: `fate_probabilities()`,
+`lin_entropy()`.
+
 ## Usage
 
 `run_moirai()`'s return values feed directly into `pseudotime_pred()` and `knn_impute()` by name:
@@ -52,6 +56,26 @@ final_pseud, pseud_norm, pseud_std, pseud_std_mean, na_all = pseudotime_pred(
 
 # Optional: impute pseudotime for cells left out of the alignment
 pseud_norm_imp = knn_impute(pseud_norm, adj_upd)
+```
+
+`adj_upd` is returned as a sparse matrix (`scipy.sparse.csr_matrix`, N x N with k non-zero
+entries per row), so that large datasets fit in memory; use `adj_upd.toarray()` if a dense
+matrix is needed for a small dataset. For datasets with many cells, the number of parallel
+jobs for the random walks can be set with `run_moirai(..., n_jobs=...)`.
+
+Fate probabilities and entropy towards user-defined terminal states (one list of cell
+indices per lineage):
+
+```python
+from entropy_comp import fate_probabilities, lin_entropy
+
+terminal_cells = [neutrophil_cells, monocyte_cells, erythroid_cells]
+
+# probability of reaching each lineage within max_steps steps (N x lineages)
+probs, absorbed = fate_probabilities(adj_upd, terminal_cells, max_steps=1000)
+
+# entropy over the lineage probabilities
+entropy, probs = lin_entropy(ad.shape[0], adj_upd, terminal_cells, max_steps=1000)
 ```
 
 See the docstrings in each function for the full parameter list and defaults.
